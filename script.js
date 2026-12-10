@@ -238,7 +238,11 @@ async function startRhythmGame(cardId) {
         const noteMap = await mapResponse.json();
         
         // Set up game data
-        rhythmNotes = [...noteMap.notes];
+        rhythmNotes = noteMap.notes
+            .map(note => ({ ...note }))
+            .sort((a, b) => a.time - b.time);
+        rhythmNextNoteIndex = 0;
+        rhythmLayout = null;
         rhythmNotes.forEach(note => {
             note.spawned = false;
             note.hit = false;
@@ -268,6 +272,7 @@ async function startRhythmGame(cardId) {
             // Start the actual game
             rhythmGameActive = true;
             rhythmStartTime = Date.now();
+            resetRhythmClock();
             rhythmAudio.play();
             startRhythmGameLoop();
         }, 800);
@@ -322,6 +327,8 @@ function resetRhythmGame() {
     rhythmHits = { perfect: 0, great: 0, good: 0, miss: 0, total: 0 };
     rhythmPressedKeys = { 'd': false, 'f': false, 'j': false, 'k': false };
     rhythmHeldKeys = { 'd': false, 'f': false, 'j': false, 'k': false }; // Reset held keys
+    rhythmNextNoteIndex = 0;
+    rhythmLastProgress = -1;
     
     // Clear all note elements
     ['d', 'f', 'j', 'k'].forEach(lane => {
@@ -343,133 +350,213 @@ function resetRhythmGame() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Timing + layout
+//
+// Every note is judged against the hit line (the thin floating line above the
+// D/F/J/K boxes). A note's centre is on that line exactly at note.time; a hold
+// note's head centre is on it at note.time and its end cap's centre at
+// note.endTime. Positions come from cached measurements and a smooth clock, so
+// a frame never forces a layout or jumps when audio.currentTime updates late.
+// ---------------------------------------------------------------------------
+const RHYTHM_LANES = ['d', 'f', 'j', 'k'];
+const RHYTHM_APPROACH_MS = 2000;   // time a note takes from the top of the lane to the hit line
+const RHYTHM_MISS_WINDOW = 150;    // ms after a note's time before it counts as missed
+let rhythmLayout = null;           // cached lane measurements, cleared on resize
+let rhythmNextNoteIndex = 0;       // next note in rhythmNotes (sorted by time) to spawn
+let rhythmLastProgress = -1;
+let rhythmClock = { base: 0, perf: 0, lastAudio: -1, last: 0 };
+
+window.addEventListener('resize', () => { rhythmLayout = null; });
+
+function getRhythmLayout() {
+    if (rhythmLayout) return rhythmLayout;
+
+    const lanes = {};
+    for (const lane of RHYTHM_LANES) {
+        const area = document.getElementById(`rhythm-note-area-${lane}`);
+        if (!area) return null;
+        lanes[lane] = {
+            area,
+            hitArea: area.parentNode.querySelector('.rhythm-hit-area'),
+            hitLine: area.parentNode.querySelector('.rhythm-hit-line')
+        };
+    }
+
+    // offsetTop/offsetHeight ignore the container's scale transform,
+    // so measuring during the slide-in animation still gives real sizes.
+    const { area, hitLine } = lanes.d;
+    const areaHeight = area.clientHeight;
+    if (!areaHeight || !hitLine) return null;
+    const hitY = hitLine.offsetTop + hitLine.offsetHeight / 2 - area.offsetTop;
+
+    // Height of a note, taken from the stylesheet
+    const probe = document.createElement('div');
+    probe.className = 'rhythm-game-note';
+    probe.style.visibility = 'hidden';
+    area.appendChild(probe);
+    const noteHeight = probe.offsetHeight || 35;
+    probe.remove();
+
+    rhythmLayout = {
+        lanes,
+        areaHeight,
+        hitY,
+        noteHeight,
+        pxPerMs: hitY / RHYTHM_APPROACH_MS
+    };
+    return rhythmLayout;
+}
+
+function resetRhythmClock() {
+    const audioMs = rhythmAudio ? rhythmAudio.currentTime * 1000 : 0;
+    rhythmClock = { base: audioMs, perf: performance.now(), lastAudio: audioMs, last: audioMs };
+}
+
+// Song position in ms. audio.currentTime only updates every few frames (and
+// unevenly), which made notes judder; this clock runs on performance.now()
+// and is gently pulled toward the audio so it never drifts away from the song.
+function getRhythmTime() {
+    if (!rhythmAudio) return 0;
+    const now = performance.now();
+    const audioMs = rhythmAudio.currentTime * 1000;
+
+    if (rhythmAudio.paused) {
+        rhythmClock = { base: audioMs, perf: now, lastAudio: audioMs, last: audioMs };
+        return audioMs;
+    }
+
+    let t = rhythmClock.base + (now - rhythmClock.perf) * (rhythmAudio.playbackRate || 1);
+
+    if (audioMs !== rhythmClock.lastAudio) {
+        rhythmClock.lastAudio = audioMs;
+        const drift = audioMs - t;
+        if (Math.abs(drift) > 80) {
+            // Seek, stall or start-up delay: jump straight to the audio
+            rhythmClock = { base: audioMs, perf: now, lastAudio: audioMs, last: audioMs };
+            return audioMs;
+        }
+        rhythmClock.base += drift * 0.05;
+        t += drift * 0.05;
+    }
+
+    if (t < rhythmClock.last) t = rhythmClock.last; // never step backwards
+    rhythmClock.last = t;
+    return t;
+}
+
 // Start rhythm game loop
 function startRhythmGameLoop() {
-    if (!rhythmGameActive) return;
-    
-    const currentTime = (Date.now() - rhythmStartTime);
-    const audioCurrentTime = rhythmAudio.currentTime * 1000;
-    
-    // Update progress bar
+    if (!rhythmGameActive || !rhythmAudio) return;
+    if (rhythmAnimationFrame) cancelAnimationFrame(rhythmAnimationFrame);
+    rhythmAnimationFrame = requestAnimationFrame(rhythmGameFrame);
+}
+
+function rhythmGameFrame() {
+    rhythmAnimationFrame = null;
+    if (!rhythmGameActive || !rhythmAudio) return;
+
+    const currentTime = getRhythmTime();
+
+    // Update progress bar (only when it visibly changes)
     const duration = rhythmAudio.duration * 1000;
-    const progressPercent = (audioCurrentTime / duration) * 100;
-    const progressFill = document.getElementById('rhythmProgressFill');
-    if (progressFill) {
-        progressFill.style.width = `${progressPercent}%`;
+    if (isFinite(duration) && duration > 0) {
+        const progressPercent = Math.min(100, (currentTime / duration) * 100);
+        if (Math.abs(progressPercent - rhythmLastProgress) >= 0.1) {
+            rhythmLastProgress = progressPercent;
+            const progressFill = document.getElementById('rhythmProgressFill');
+            if (progressFill) progressFill.style.width = `${progressPercent}%`;
+        }
     }
-    
+
     // Update notes
-    updateRhythmNotes(audioCurrentTime);
-    
+    updateRhythmNotes(currentTime);
+
     // Check if song ended
     if (rhythmAudio.ended) {
         endRhythmGame();
         return;
     }
-    
-    // Continue loop
-    rhythmAnimationFrame = requestAnimationFrame(startRhythmGameLoop);
+
+    rhythmAnimationFrame = requestAnimationFrame(rhythmGameFrame);
 }
 
 function updateRhythmNotes(currentTime) {
-    // Spawn window
-    const spawnWindow = 2000;
-    
-    // Spawn new notes
-    const notesToSpawn = rhythmNotes.filter(note => 
-        note.time > currentTime && 
-        note.time <= currentTime + spawnWindow && 
-        !note.spawned
-    );
-    
-    notesToSpawn.forEach(note => {
-        spawnRhythmNote(note);
+    const layout = getRhythmLayout();
+    if (!layout) return;
+    const { hitY, pxPerMs, noteHeight, areaHeight } = layout;
+
+    // A note enters at the top of the lane this many ms before its time
+    const leadTime = (hitY + noteHeight) / pxPerMs;
+
+    // Spawn new notes (rhythmNotes is sorted by time)
+    while (rhythmNextNoteIndex < rhythmNotes.length &&
+           rhythmNotes[rhythmNextNoteIndex].time <= currentTime + leadTime) {
+        const note = rhythmNotes[rhythmNextNoteIndex++];
+        if (note.spawned) continue;
         note.spawned = true;
+        if (note.time < currentTime - RHYTHM_MISS_WINDOW) continue; // already gone by
+        spawnRhythmNote(note, layout);
         rhythmActiveNotes.push(note);
-    });
-    
-    // Update positions of active notes
-    rhythmActiveNotes.forEach(note => {
-        if (note.element) {
-            const noteArea = document.getElementById(`rhythm-note-area-${note.lane}`);
-            if (!noteArea) return;
-            
-            const laneHeight = noteArea.clientHeight;
-            const playableHeight = laneHeight;
-            
-            if (note.isHold) {
-                if (!note.holdStarted) {
-                    const timeDiff = note.time - currentTime;
-                    let progress = 1 - (timeDiff / spawnWindow);
-                    progress = Math.max(0, Math.min(1, progress));
-                    
-                    const topPosition = progress * playableHeight;
-                    let topPercentage = (topPosition / laneHeight) * 100;
-                    
-                    // Adjust position so HEAD reaches the hit line at the correct god forsaken time 
-                    const holdHeight = parseFloat(note.element.style.height) || 100;
-                    const holdHeightPercentage = (holdHeight / laneHeight) * 100;
-                    const adjustedTopPercentage = topPercentage - holdHeightPercentage;
-                    
-                    note.element.style.top = `${Math.max(-holdHeightPercentage, Math.min(100, adjustedTopPercentage))}%`;
-                    
-                    // Check if hold head has passed the hit line
-                    if (timeDiff < -150 && !note.missed) {
-                        rhythmNoteMissed(note);
-                    }
-                } else if (note.holding) {
-                    // During hold: continue moving based on END timing
-                    const endTimeDiff = note.endTime - currentTime;
-                    let endProgress = 1 - (endTimeDiff / spawnWindow);
-                    endProgress = Math.max(0, Math.min(1, endProgress));
-                    
-                    // Position so the END (top of hold note) reaches hit line when hold should end
-                    const endTopPosition = endProgress * playableHeight;
-                    const endTopPercentage = (endTopPosition / laneHeight) * 100;
-                    
-                    note.element.style.top = `${Math.max(-20, Math.min(100, endTopPercentage))}%`;
-                    
-                    // Visual feedback for active hold
-                    if (!note.element.classList.contains('hold-active')) {
-                        note.element.classList.add('hold-active');
-                    }
-                }
-            } else {
-                // Regular notes - same as before
-                const timeDiff = note.time - currentTime;
-                let progress = 1 - (timeDiff / spawnWindow);
-                progress = Math.max(0, Math.min(1, progress));
-                
-                const topPosition = progress * playableHeight;
-                let topPercentage = (topPosition / laneHeight) * 100;
-                
-                note.element.style.top = `${Math.max(0, Math.min(100, topPercentage))}%`;
-                
-                // Check if note is missed
-                if (timeDiff < -150 && !note.hit && !note.missed) {
-                    rhythmNoteMissed(note);
-                }
+    }
+
+    // Position active notes
+    for (const note of rhythmActiveNotes) {
+        if (!note.element) continue;
+
+        if (note.isHold) {
+            positionHoldNote(note, currentTime, layout);
+            if (!note.holdStarted && !note.missed &&
+                currentTime - note.time > RHYTHM_MISS_WINDOW) {
+                rhythmNoteMissed(note);
+            }
+        } else {
+            const centerY = hitY - (note.time - currentTime) * pxPerMs;
+            note.element.style.translate = `0 ${centerY - noteHeight / 2}px`;
+
+            if (!note.hit && !note.missed && currentTime - note.time > RHYTHM_MISS_WINDOW) {
+                rhythmNoteMissed(note);
             }
         }
-    });
-    
+    }
+
     updateHoldNotes(currentTime);
-    
-    // Remove notes that are far past
-    const notesToRemove = rhythmActiveNotes.filter(note => {
+
+    // Remove notes that are done or have left the lane
+    const passedTime = (areaHeight - hitY + noteHeight) / pxPerMs;
+    rhythmActiveNotes = rhythmActiveNotes.filter(note => {
+        let done;
         if (note.isHold) {
-            return (note.hit || note.missed) && !note.holding;
+            done = ((note.hit || note.missed) && !note.holding) ||
+                   note.endTime < currentTime - passedTime;
         } else {
-            return note.time < currentTime - 500;
+            done = note.time < currentTime - Math.max(500, passedTime);
         }
+        if (done && note.element) {
+            // Let hit/miss fade-outs play before removing
+            const el = note.element;
+            if (note.hit || note.missed) setTimeout(() => el.remove(), 200);
+            else el.remove();
+        }
+        return !done;
     });
-    
-    notesToRemove.forEach(note => {
-        if (note.element) note.element.remove();
-    });
-    
-    rhythmActiveNotes = rhythmActiveNotes.filter(note => !notesToRemove.includes(note));
 }
+
+// Hold note layout: the head's centre follows note.time and the end cap's
+// centre follows note.endTime. While the key is held, the head stays on the
+// hit line and the tail shrinks into it.
+function positionHoldNote(note, currentTime, layout) {
+    const { hitY, pxPerMs, noteHeight } = layout;
+
+    let headY = hitY - (note.time - currentTime) * pxPerMs;
+    if (note.holding) headY = hitY;
+    const endY = Math.min(headY, hitY - (note.endTime - currentTime) * pxPerMs);
+
+    const span = headY - endY; // distance between the end cap's and head's centres
+    note.element.style.height = `${span + noteHeight}px`;
+    note.element.style.translate = `0 ${endY - noteHeight / 2}px`;
+}
+
 function updateHoldNotes(currentTime) {
     // Check hold notes that are being held but key is released
     rhythmHoldNotes.forEach(note => {
@@ -552,8 +639,9 @@ function updateHoldNotes(currentTime) {
     });
     
     // Update visual feedback for active holds
-    ['d', 'f', 'j', 'k'].forEach(lane => {
-        const hitArea = document.querySelector(`.rhythm-hit-area-${lane}`);
+    const layout = getRhythmLayout();
+    RHYTHM_LANES.forEach(lane => {
+        const hitArea = layout && layout.lanes[lane].hitArea;
         if (!hitArea) return;
         
         const hasActiveHold = rhythmHoldNotes.some(note => 
@@ -572,58 +660,47 @@ function updateHoldNotes(currentTime) {
     // Clean up completed hold notes
     rhythmHoldNotes = rhythmHoldNotes.filter(note => note.holding);
 }
-function spawnRhythmNote(note) {
-    const noteArea = document.getElementById(`rhythm-note-area-${note.lane}`);
+function spawnRhythmNote(note, layout = getRhythmLayout()) {
+    if (!layout) return;
+    const noteArea = layout.lanes[note.lane] && layout.lanes[note.lane].area;
     if (!noteArea) return;
-    
+
     const noteElement = document.createElement('div');
-    
-    // Check if it's a hold note
+
     if (note.type === 'hold' && note.duration) {
-        // Create hold note with proper structure
         noteElement.className = `rhythm-game-note rhythm-game-note-${note.lane} rhythm-hold-note`;
-        
-        // Calculate hold note length based on duration and fall speed
-        const spawnWindow = 2000; // Same as in updateRhythmNotes
-        const laneHeight = noteArea.clientHeight;
-        const playableHeight = laneHeight;
-        
-        // Calculate how long the hold note should be in pixels
-        const holdLengthInPixels = (note.duration / spawnWindow) * playableHeight;
-        
+
+        // End cap on top, head at the bottom, tail joining their centres.
+        // Sizes and positions are set every frame by positionHoldNote().
+        const half = layout.noteHeight / 2;
         noteElement.innerHTML = `
-            <div class="rhythm-hold-end"></div>
-            <div class="rhythm-hold-tail" style="height: ${holdLengthInPixels}px;"></div>
-            <div class="rhythm-hold-head"></div>
+            <div class="rhythm-hold-tail" style="top: ${half}px; bottom: ${half}px;"></div>
+            <div class="rhythm-hold-end" style="height: ${layout.noteHeight}px;"></div>
+            <div class="rhythm-hold-head" style="height: ${layout.noteHeight}px;"></div>
         `;
-        
-        // Calculate total height: end + tail + head
-        const totalHeight = 35 + holdLengthInPixels + 35; // end(35px) + tail + head(35px)
-        noteElement.style.height = `${totalHeight}px`;
-        
-        // Store additional properties for hold notes
+
         note.isHold = true;
         note.holdStarted = false;
         note.holding = false;
         note.holdReleased = false;
         note.endTime = note.time + note.duration;
     } else {
-        // Regular note
         noteElement.className = `rhythm-game-note rhythm-game-note-${note.lane}`;
-        noteElement.style.height = '35px';
         note.isHold = false;
     }
-    
-    noteElement.style.top = '0%';
+
+    // Start above the lane; the next position update moves it into place
+    noteElement.style.translate = `0 ${-layout.areaHeight}px`;
     noteArea.appendChild(noteElement);
     note.element = noteElement;
 }
 
 function checkRhythmNoteHit(key) {
-    const currentTime = rhythmAudio.currentTime * 1000;
+    // Same clock the notes are drawn with, so what you see is what gets judged
+    const currentTime = getRhythmTime();
     
     const notesInLane = rhythmActiveNotes.filter(note => 
-        note.lane === key && !note.hit && !note.missed
+        note.lane === key && !note.hit && !note.missed && !note.holdStarted
     );
     
     if (notesInLane.length === 0) return;
@@ -701,7 +778,7 @@ function handleRhythmKeyUp(event) {
     handleHoldNoteRelease(key);
 }
 function handleHoldNoteRelease(key) {
-    const currentTime = rhythmAudio.currentTime * 1000;
+    const currentTime = getRhythmTime();
     
     // Find active hold notes in this lane
     const holdNotesInLane = rhythmHoldNotes.filter(note => 
@@ -942,35 +1019,20 @@ function createJudgmentParticles(hitAreaRect) {
         particle.style.top = `${hitAreaRect.top + hitAreaRect.height / 2}px`;
         particle.style.zIndex = '1000';
         particle.style.pointerEvents = 'none';
-        particle.style.animation = `particleFloat${i} 1s ease-out forwards`;
-        
         document.body.appendChild(particle);
         
-        // Create unique animation for each particle
         const angle = (i / particles) * Math.PI * 2;
         const distance = 50;
         const endX = Math.cos(angle) * distance;
         const endY = Math.sin(angle) * distance;
         
-        const style = document.createElement('style');
-        style.textContent = `
-            @keyframes particleFloat${i} {
-                0% { 
-                    opacity: 1; 
-                    transform: translate(0, 0) scale(1);
-                }
-                100% { 
-                    opacity: 0; 
-                    transform: translate(${endX}px, ${endY}px) scale(0);
-                }
-            }
-        `;
-        document.head.appendChild(style);
-        
-        setTimeout(() => {
-            particle.remove();
-            style.remove();
-        }, 1000);
+        // Web Animations API instead of injecting a <style> per particle,
+        // which forced a full style recalculation on every perfect hit
+        particle.animate([
+            { opacity: 1, transform: 'translate(0, 0) scale(1)' },
+            { opacity: 0, transform: `translate(${endX}px, ${endY}px) scale(0)` }
+        ], { duration: 1000, easing: 'ease-out', fill: 'forwards' })
+            .onfinish = () => particle.remove();
     }
 }
 
